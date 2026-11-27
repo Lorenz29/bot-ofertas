@@ -17,7 +17,7 @@ jobs:
     env:
       STATE_KEY: ${{ secrets.STATE_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Descifrar estado
         run: |
