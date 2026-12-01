@@ -1,0 +1,17 @@
+[Unit]
+Description=Bot de Telegram que avisa cuando un producto vuelve a stock
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=stockbot
+EnvironmentFile=/etc/stock-bot.env
+Environment=STATE_FILE=/var/lib/stock-bot/state.json
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=/var/lib/stock-bot
+ExecStart=/usr/bin/python3 /opt/bot-ofertas/bot.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

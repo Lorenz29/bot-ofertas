@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """Bot de Telegram que avisa cuando un producto vuelve a stock.
 
-Pensado para correr cada 30 min (GitHub Actions / cron). En cada corrida:
-  1. Lee los comandos nuevos que le mandaste al bot (getUpdates):
+Queda corriendo como servicio (ver deploy/). Todo el tiempo:
+  1. Escucha los comandos que le mandás al bot (long polling, responde al toque):
        /add <url> [precio_max]   agrega un producto
        /list                     lista los productos vigilados
        /del <n>                  borra el producto n de /list
-       /check                    fuerza el chequeo (respuesta en la próxima corrida)
-  2. Revisa cada producto leyendo su JSON-LD (schema.org Product/Offer),
-     que usan Bidcom, Tiendanube, VTEX, Shopify, WooCommerce y muchas tiendas más.
+       /check                    chequea todo ahora
+  2. Cada CHECK_EVERY segundos (15 min por defecto) revisa cada producto leyendo su
+     JSON-LD (schema.org Product/Offer), que usan Bidcom, Tiendanube, VTEX, Shopify,
+     WooCommerce y muchas tiendas más.
   3. Avisa solo en la transición "sin stock -> en stock" (y si cumple el precio máx).
 
-El estado queda en state.json (el workflow lo commitea de vuelta al repo).
-Solo obedece comandos del chat TELEGRAM_CHAT_ID.
+El estado queda en STATE_FILE. Solo obedece comandos del chat TELEGRAM_CHAT_ID.
 """
 import json
 import os
 import re
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -24,13 +25,16 @@ from pathlib import Path
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = str(os.environ["TELEGRAM_CHAT_ID"])
 STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
+CHECK_EVERY = int(os.getenv("CHECK_EVERY", "900"))  # segundos entre chequeos de stock
+POLL_TIMEOUT = 50                                   # long polling de Telegram
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
 
 
 # ---------- Telegram ----------
 def tg(method: str, **params):
     data = urllib.parse.urlencode(params).encode()
-    with urllib.request.urlopen(f"https://api.telegram.org/bot{TOKEN}/{method}", data, timeout=30) as r:
+    timeout = int(params.get("timeout", 0)) + 30
+    with urllib.request.urlopen(f"https://api.telegram.org/bot{TOKEN}/{method}", data, timeout=timeout) as r:
         return json.load(r)["result"]
 
 
@@ -46,7 +50,9 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(STATE_FILE)  # atómico: nunca queda un state.json a medio escribir
 
 
 # ---------- Scraping ----------
@@ -107,16 +113,20 @@ def fmt_price(p) -> str:
 
 # ---------- Comandos ----------
 HELP = ("Comandos:\n/add <url> [precio_max]\n/list\n/del <n>\n/check\n\n"
-        "Te aviso cuando un producto pase de sin stock a en stock (cada ~30 min).")
+        f"Reviso el stock cada {CHECK_EVERY // 60} min y te aviso cuando un producto "
+        "pase de sin stock a en stock.")
 
 
-def handle_commands(state: dict) -> None:
-    updates = tg("getUpdates", offset=state["offset"], timeout=0)
+def handle_commands(state: dict) -> bool:
+    """Espera mensajes nuevos (hasta POLL_TIMEOUT s). Devuelve True si pidieron /check."""
+    check_now = False
+    updates = tg("getUpdates", offset=state["offset"], timeout=POLL_TIMEOUT)
     for u in updates:
         state["offset"] = u["update_id"] + 1
         msg = u.get("message") or {}
         if str(msg.get("chat", {}).get("id")) != CHAT_ID:
-            continue  # ignora a cualquier otro que le escriba al bot
+            print(f"ignoro mensaje de otro chat: {msg.get('chat', {}).get('id')}", flush=True)
+            continue  # no obedece a nadie más
         parts = (msg.get("text") or "").split()
         if not parts:
             continue
@@ -124,7 +134,11 @@ def handle_commands(state: dict) -> None:
 
         if cmd == "/add" and args:
             url = args[0]
-            max_price = float(args[1].replace(".", "").replace(",", ".")) if len(args) > 1 else None
+            try:
+                max_price = float(args[1].replace(".", "").replace(",", ".")) if len(args) > 1 else None
+            except ValueError:
+                send("El precio máximo tiene que ser un número, ej: /add <url> 150000")
+                continue
             if any(p["url"] == url for p in state["products"]):
                 send("Ya lo estaba vigilando.")
                 continue
@@ -155,21 +169,21 @@ def handle_commands(state: dict) -> None:
             else:
                 send("Número inválido, mirá /list")
         elif cmd == "/check":
-            pass  # el chequeo corre igual a continuación
+            check_now = True
         else:
             send(HELP)
+    return check_now
 
 
 # ---------- Chequeo ----------
 def check_products(state: dict) -> None:
-    # Ojo: en un repo público los logs de Actions son públicos -> no imprimir nombres ni URLs.
     for i, p in enumerate(state["products"], 1):
         try:
             info = parse_offer(fetch(p["url"]))
         except Exception as e:
             p["errors"] = p.get("errors", 0) + 1
-            print(f"producto {i}: error ({type(e).__name__})")
-            if p["errors"] == 6:  # ~3 h seguidas fallando
+            print(f"[{i}] ERROR {p['url']}: {e}", flush=True)
+            if p["errors"] == max(1, 3 * 3600 // CHECK_EVERY):  # ~3 h seguidas fallando
                 send(f"⚠️ Hace rato que no puedo leer:\n{p['name']}\n{p['url']}\n({e})")
             continue
         p["errors"] = 0
@@ -179,14 +193,28 @@ def check_products(state: dict) -> None:
         if now_available and not was_available:
             send(f"🟢 ¡Volvió a stock!\n{info['name']}\nPrecio: {fmt_price(info['price'])}\n{p['url']}")
         p.update(in_stock=info["in_stock"], price=info["price"], price_ok=price_ok, name=info["name"])
-        print(f"producto {i}: {'en stock' if info['in_stock'] else 'sin stock'}")
+        print(f"[{i}] {'IN ' if info['in_stock'] else 'OUT'} {fmt_price(info['price']):>12}  {p['name'][:60]}",
+              flush=True)
 
 
 def main() -> None:
     state = load_state()
-    handle_commands(state)
-    check_products(state)
-    save_state(state)
+    print(f"arrancando: {len(state['products'])} productos, chequeo cada {CHECK_EVERY}s", flush=True)
+    next_check = 0.0
+    while True:
+        try:
+            check_now = handle_commands(state)
+            save_state(state)
+            if check_now or time.monotonic() >= next_check:
+                check_products(state)
+                save_state(state)
+                next_check = time.monotonic() + CHECK_EVERY
+                if check_now:
+                    on = sum(p["in_stock"] for p in state["products"])
+                    send(f"Chequeado: {on}/{len(state['products'])} en stock. Detalle con /list")
+        except Exception as e:  # sin red, Telegram caído, etc.: espera y reintenta
+            print(f"error en el loop: {e!r}", flush=True)
+            time.sleep(15)
 
 
 if __name__ == "__main__":
