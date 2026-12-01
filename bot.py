@@ -3,11 +3,11 @@
 
 Queda corriendo como servicio (ver deploy/). Todo el tiempo:
   1. Escucha los comandos que le mandás al bot (long polling, responde al toque):
-       /add <url> [precio_max]   agrega un producto
+       /add <url> [-p precio_max] [-t intervalo]   agrega un producto
        /list                     lista los productos vigilados
        /del <n>                  borra el producto n de /list
        /check                    chequea todo ahora
-  2. Cada CHECK_EVERY segundos (15 min por defecto) revisa cada producto leyendo su
+  2. Revisa cada producto con su propio intervalo (-t; CHECK_EVERY = 15 min por defecto) leyendo su
      JSON-LD (schema.org Product/Offer), que usan Bidcom, Tiendanube, VTEX, Shopify,
      WooCommerce y muchas tiendas más.
   3. Avisa solo en la transición "sin stock -> en stock" (y si cumple el precio máx).
@@ -25,7 +25,8 @@ from pathlib import Path
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = str(os.environ["TELEGRAM_CHAT_ID"])
 STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
-CHECK_EVERY = int(os.getenv("CHECK_EVERY", "900"))  # segundos entre chequeos de stock
+CHECK_EVERY = int(os.getenv("CHECK_EVERY", "900"))  # intervalo por defecto entre chequeos (s)
+MIN_EVERY = 30                                      # intervalo mínimo permitido con -t
 POLL_TIMEOUT = 50                                   # long polling de Telegram
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
 
@@ -112,15 +113,73 @@ def fmt_price(p) -> str:
 
 
 # ---------- Comandos ----------
-HELP = ("Comandos:\n/add <url> [precio_max]\n/list\n/del <n>\n/check\n\n"
-        f"Reviso el stock cada {CHECK_EVERY // 60} min y te aviso cuando un producto "
-        "pase de sin stock a en stock.")
+HELP = (
+    "Comandos:\n"
+    "/add <url> [-p precio_max] [-t intervalo]\n"
+    "   ej: /add https://tienda.com/algo -p 50000 -t 60\n"
+    "   -t en segundos, o con unidad: 90s, 5m, 1h\n"
+    "/list\n/del <n>\n/check\n\n"
+    f"Por defecto reviso cada {CHECK_EVERY // 60} min (mínimo {MIN_EVERY}s) y te aviso "
+    "cuando un producto pase de sin stock a en stock."
+)
 
 
-def handle_commands(state: dict) -> bool:
-    """Espera mensajes nuevos (hasta POLL_TIMEOUT s). Devuelve True si pidieron /check."""
+def parse_price(text: str) -> float:
+    return float(text.replace("$", "").replace(".", "").replace(",", "."))
+
+
+def parse_duration(text: str) -> int:
+    """'60' / '60s' -> 60, '5m' -> 300, '1h' -> 3600."""
+    m = re.fullmatch(r"(\d+)\s*([smh]?)", text.strip().lower())
+    if not m:
+        raise ValueError
+    return int(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[m[2]]
+
+
+def fmt_every(sec: int) -> str:
+    if sec % 3600 == 0:
+        return f"{sec // 3600} h"
+    if sec % 60 == 0:
+        return f"{sec // 60} min"
+    return f"{sec} s"
+
+
+def parse_add(args: list) -> tuple:
+    """/add <url> [-p precio] [-t intervalo]. También acepta /add <url> <precio> (formato viejo)."""
+    url, rest = args[0], args[1:]
+    max_price, every = None, CHECK_EVERY
+    i = 0
+    while i < len(rest):
+        flag = rest[i]
+        if flag in ("-p", "-t"):
+            if i + 1 >= len(rest):
+                raise ValueError(f"falta el valor después de {flag}")
+            val = rest[i + 1]
+            i += 2
+        elif i == 0 and not flag.startswith("-"):
+            flag, val = "-p", flag  # formato viejo: /add <url> <precio>
+            i += 1
+        else:
+            raise ValueError(f"no entiendo «{flag}»")
+        if flag == "-p":
+            try:
+                max_price = parse_price(val)
+            except ValueError:
+                raise ValueError(f"el precio «{val}» no es un número") from None
+        else:
+            try:
+                every = parse_duration(val)
+            except ValueError:
+                raise ValueError(f"el intervalo «{val}» no es válido (ej: 60, 90s, 5m, 1h)") from None
+            if every < MIN_EVERY:
+                raise ValueError(f"el intervalo mínimo es {MIN_EVERY}s, para no hacer que la tienda te bloquee")
+    return url, max_price, every
+
+
+def handle_commands(state: dict, wait: int) -> bool:
+    """Espera mensajes nuevos (hasta `wait` s). Devuelve True si pidieron /check."""
     check_now = False
-    updates = tg("getUpdates", offset=state["offset"], timeout=POLL_TIMEOUT)
+    updates = tg("getUpdates", offset=state["offset"], timeout=wait)
     for u in updates:
         state["offset"] = u["update_id"] + 1
         msg = u.get("message") or {}
@@ -133,14 +192,13 @@ def handle_commands(state: dict) -> bool:
         cmd, args = parts[0].split("@")[0].lower(), parts[1:]
 
         if cmd == "/add" and args:
-            url = args[0]
             try:
-                max_price = float(args[1].replace(".", "").replace(",", ".")) if len(args) > 1 else None
-            except ValueError:
-                send("El precio máximo tiene que ser un número, ej: /add <url> 150000")
+                url, max_price, every = parse_add(args)
+            except ValueError as e:
+                send(f"❌ {e}\nUso: /add <url> [-p precio_max] [-t intervalo]")
                 continue
             if any(p["url"] == url for p in state["products"]):
-                send("Ya lo estaba vigilando.")
+                send("Ya lo estaba vigilando. Si querés cambiarle algo, borralo con /del y agregalo de nuevo.")
                 continue
             try:
                 info = parse_offer(fetch(url))
@@ -149,17 +207,20 @@ def handle_commands(state: dict) -> bool:
                 continue
             price_ok = max_price is None or (info["price"] is not None and info["price"] <= max_price)
             state["products"].append({"url": url, "name": info["name"], "max_price": max_price,
+                                      "every": every, "last_check": time.time(),
                                       "in_stock": info["in_stock"], "price": info["price"],
                                       "price_ok": price_ok})
             estado = "✅ en stock" if info["in_stock"] else "⛔ sin stock"
             send(f"Agregado: {info['name']}\n{estado} · {fmt_price(info['price'])}"
-                 + (f" · tope {fmt_price(max_price)}" if max_price else ""))
+                 + (f" · tope {fmt_price(max_price)}" if max_price else "")
+                 + f"\nLo reviso cada {fmt_every(every)}")
         elif cmd == "/list":
             if not state["products"]:
                 send("No estoy vigilando nada. Usá /add <url>")
                 continue
             lines = [f"{i}. {'✅' if p['in_stock'] else '⛔'} {p['name'][:60]} · {fmt_price(p['price'])}"
                      + (f" (tope {fmt_price(p['max_price'])})" if p.get("max_price") else "")
+                     + f" · cada {fmt_every(every_of(p))}"
                      for i, p in enumerate(state["products"], 1)]
             send("\n".join(lines))
         elif cmd == "/del" and args and args[0].isdigit():
@@ -176,42 +237,56 @@ def handle_commands(state: dict) -> bool:
 
 
 # ---------- Chequeo ----------
-def check_products(state: dict) -> None:
-    for i, p in enumerate(state["products"], 1):
-        try:
-            info = parse_offer(fetch(p["url"]))
-        except Exception as e:
-            p["errors"] = p.get("errors", 0) + 1
-            print(f"[{i}] ERROR {p['url']}: {e}", flush=True)
-            if p["errors"] == max(1, 3 * 3600 // CHECK_EVERY):  # ~3 h seguidas fallando
-                send(f"⚠️ Hace rato que no puedo leer:\n{p['name']}\n{p['url']}\n({e})")
-            continue
-        p["errors"] = 0
-        price_ok = p.get("max_price") is None or (info["price"] is not None and info["price"] <= p["max_price"])
-        was_available = p["in_stock"] and p.get("price_ok", True)
-        now_available = info["in_stock"] and price_ok
-        if now_available and not was_available:
-            send(f"🟢 ¡Volvió a stock!\n{info['name']}\nPrecio: {fmt_price(info['price'])}\n{p['url']}")
-        p.update(in_stock=info["in_stock"], price=info["price"], price_ok=price_ok, name=info["name"])
-        print(f"[{i}] {'IN ' if info['in_stock'] else 'OUT'} {fmt_price(info['price']):>12}  {p['name'][:60]}",
-              flush=True)
+def every_of(p: dict) -> int:
+    return p.get("every") or CHECK_EVERY
+
+
+def next_due(p: dict) -> float:
+    return p.get("last_check", 0) + every_of(p)
+
+
+def check_product(i: int, p: dict) -> None:
+    p["last_check"] = time.time()
+    try:
+        info = parse_offer(fetch(p["url"]))
+    except Exception as e:
+        p["errors"] = p.get("errors", 0) + 1
+        print(f"[{i}] ERROR {p['url']}: {e}", flush=True)
+        if p["errors"] == max(1, 3 * 3600 // every_of(p)):  # ~3 h seguidas fallando
+            send(f"⚠️ Hace rato que no puedo leer:\n{p['name']}\n{p['url']}\n({e})")
+        return
+    p["errors"] = 0
+    price_ok = p.get("max_price") is None or (info["price"] is not None and info["price"] <= p["max_price"])
+    was_available = p["in_stock"] and p.get("price_ok", True)
+    now_available = info["in_stock"] and price_ok
+    if now_available and not was_available:
+        send(f"🟢 ¡Volvió a stock!\n{info['name']}\nPrecio: {fmt_price(info['price'])}\n{p['url']}")
+    p.update(in_stock=info["in_stock"], price=info["price"], price_ok=price_ok, name=info["name"])
+    print(f"[{i}] {'IN ' if info['in_stock'] else 'OUT'} {fmt_price(info['price']):>12}  {p['name'][:60]}",
+          flush=True)
 
 
 def main() -> None:
     state = load_state()
-    print(f"arrancando: {len(state['products'])} productos, chequeo cada {CHECK_EVERY}s", flush=True)
-    next_check = 0.0
+    print(f"arrancando: {len(state['products'])} productos, intervalo por defecto {CHECK_EVERY}s", flush=True)
     while True:
         try:
-            check_now = handle_commands(state)
+            # 1. Revisa los productos a los que les toca.
+            for i, p in enumerate(state["products"], 1):
+                if time.time() >= next_due(p):
+                    check_product(i, p)
+                    save_state(state)
+            # 2. Escucha Telegram hasta que le toque al próximo producto (máx POLL_TIMEOUT).
+            soonest = min((next_due(p) for p in state["products"]), default=time.time() + POLL_TIMEOUT)
+            wait = int(min(max(soonest - time.time(), 0), POLL_TIMEOUT))
+            check_now = handle_commands(state, wait)
             save_state(state)
-            if check_now or time.monotonic() >= next_check:
-                check_products(state)
+            if check_now:
+                for i, p in enumerate(state["products"], 1):
+                    check_product(i, p)
                 save_state(state)
-                next_check = time.monotonic() + CHECK_EVERY
-                if check_now:
-                    on = sum(p["in_stock"] for p in state["products"])
-                    send(f"Chequeado: {on}/{len(state['products'])} en stock. Detalle con /list")
+                on = sum(p["in_stock"] for p in state["products"])
+                send(f"Chequeado: {on}/{len(state['products'])} en stock. Detalle con /list")
         except Exception as e:  # sin red, Telegram caído, etc.: espera y reintenta
             print(f"error en el loop: {e!r}", flush=True)
             time.sleep(15)
